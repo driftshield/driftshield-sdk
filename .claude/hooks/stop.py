@@ -131,20 +131,6 @@ def transcripts(hook_input: dict, agents: dict) -> list[dict]:
     return found
 
 
-def settle(paths: list[Path], max_wait: float = 10.0) -> None:
-    """Transcripts are written asynchronously; wait until sizes stop moving."""
-    deadline, last = time.time() + max_wait, None
-    while time.time() < deadline:
-        sizes = [p.stat().st_size if p.exists() else 0 for p in paths]
-        if sizes == last:
-            return
-        last = sizes
-        time.sleep(1)
-
-
-LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
-
-
 def key_safe_api_base() -> str | None:
     if os.environ.get("DS_DRIFTSHIELD_API_BASE"):
         base = os.environ["DS_DRIFTSHIELD_API_BASE"].rstrip("/")
@@ -152,7 +138,7 @@ def key_safe_api_base() -> str | None:
         m = re.match(r"^(https?://[^/]+)", os.environ.get("DRIFTSHIELD_INTAKE_URL", ""))
         base = m.group(1) if m else ""
     parts = urlsplit(base)
-    return base if parts.scheme == "https" or parts.hostname in LOOPBACK_HOSTS else None
+    return base if parts.scheme == "https" or parts.hostname in hubsend.LOOPBACK_HOSTS else None
 
 
 def post_links(base: str, body: dict, deadline: float) -> tuple[int | None, dict]:
@@ -350,7 +336,7 @@ def main() -> int:
     facts = integrity(run)
     agents = dslib.read_json(dslib.work() / "agents.json", {}) or {}
     found = transcripts(hook_input, agents)
-    settle([t["path"] for t in found])
+    hubsend.settle([t["path"] for t in found])
     tokens, models = {}, {"lead": run.get("model")}
     for t in found:
         u = usage(t["path"])

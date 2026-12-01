@@ -12,10 +12,12 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Literal, TypedDict
+from urllib.parse import urlsplit
 
 HUB = "https://hub.driftshield.ai"
 BUILDS = {("Linux", "x86_64"): "ds-linux-x86_64", ("Linux", "aarch64"): "ds-linux-arm64",
           ("Darwin", "arm64"): "ds-macos-arm64"}
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 
 
 class HubOutcome(TypedDict):
@@ -24,7 +26,22 @@ class HubOutcome(TypedDict):
 
 
 def hub() -> str:
-    return os.environ.get("DS_HUB_URL", HUB).rstrip("/")
+    url = os.environ.get("DS_HUB_URL", HUB).rstrip("/")
+    parts = urlsplit(url)
+    if parts.scheme != "https" and parts.hostname not in LOOPBACK_HOSTS:
+        raise RuntimeError("the hub address must be https")
+    return url
+
+
+def settle(paths: list[Path], max_wait: float = 10.0) -> None:
+    """Transcripts are written asynchronously; wait until sizes stop moving."""
+    deadline, last = time.time() + max_wait, None
+    while time.time() < deadline:
+        sizes = [p.stat().st_size if p.exists() else 0 for p in paths]
+        if sizes == last:
+            return
+        last = sizes
+        time.sleep(1)
 
 
 def fetch(url: str, deadline: float) -> bytes:
@@ -57,6 +74,7 @@ def send(transcripts: list[Path], repository: str, deadline: float) -> HubOutcom
     if not files:
         return {"status": "failed", "detail": "no transcript to send"}
     try:
+        settle([Path(p) for p in files])
         with tempfile.TemporaryDirectory() as folder:
             ds = install(Path(folder), deadline)
             proc = subprocess.run([str(ds), "send-claude", "--hub", hub(), "--workflow", repository.split("/")[-1],
