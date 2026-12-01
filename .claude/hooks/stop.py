@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Stop and StopFailure (cloud routine only): end the run, build the record,
-send the transcripts to DriftShield and the whole run to the private store.
+send the transcripts to DriftShield and the hub, and the whole run to the private store.
 
 The end state comes from this run's own label writes, never from labels an
 earlier run left; agent:stop wins. A run that ends interrupted or unknown
@@ -12,9 +12,7 @@ base, and the kit's digest at both ends.
 Then, inside one deadline under the hook's 600 s limit:
   1. every transcript through the public SDK (receipts kept as they arrive)
   2. session links that tie those uploads to the issue and PR
-  3. the work records body for the run's issue (records.py), within its own short budget (DS_RECORDS_BUDGET_S,
-     default 120 s, and always ending 150 s before the deadline); the outcome is a `records.posted` event, and
-     running out of time is a failed outcome, never a reason to skip the next step
+  3. the lead's transcript to the hub (hubsend.py)
   4. the run bundle, record included, for the private store, only if DS_RUNS_BUCKET and its keys
      are set (runstore.py); last, so a failure there can never cost DriftShield its copy
 The record never goes to DriftShield: it is internal delivery data, kept in the private store.
@@ -31,13 +29,13 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 sys.dont_write_bytecode = True  # keep the kit folder clean
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dslib  # noqa: E402
-import records  # noqa: E402
+import hubsend  # noqa: E402
 
 BUDGET_S = int(os.environ.get("DS_STOP_BUDGET_S", "540"))  # under the 600 s hook timeout
 END_LABELS = {"agent:pr-ready": ("pr_ready", None), "agent:needs-info": ("needs_info", "needs_info"),
@@ -133,22 +131,32 @@ def transcripts(hook_input: dict, agents: dict) -> list[dict]:
     return found
 
 
-def settle(paths: list[Path], max_wait: float = 10.0) -> None:
-    """Transcripts are written asynchronously; wait until sizes stop moving."""
-    deadline, last = time.time() + max_wait, None
-    while time.time() < deadline:
-        sizes = [p.stat().st_size if p.exists() else 0 for p in paths]
-        if sizes == last:
-            return
-        last = sizes
-        time.sleep(1)
-
-
-def api_base() -> str | None:
+def key_safe_api_base() -> str | None:
     if os.environ.get("DS_DRIFTSHIELD_API_BASE"):
-        return os.environ["DS_DRIFTSHIELD_API_BASE"].rstrip("/")
-    m = re.match(r"^(https?://[^/]+)", os.environ.get("DRIFTSHIELD_INTAKE_URL", ""))
-    return m.group(1) if m else None
+        base = os.environ["DS_DRIFTSHIELD_API_BASE"].rstrip("/")
+    else:
+        m = re.match(r"^(https?://[^/]+)", os.environ.get("DRIFTSHIELD_INTAKE_URL", ""))
+        base = m.group(1) if m else ""
+    parts = urlsplit(base)
+    return base if parts.scheme == "https" or parts.hostname in hubsend.LOOPBACK_HOSTS else None
+
+
+def post_links(base: str, body: dict, deadline: float) -> tuple[int | None, dict]:
+    request = urllib.request.Request(base + "/v1/teams/work/evidence", data=json.dumps(body).encode(), method="POST",
+                                     headers={"Content-Type": "application/json", "User-Agent": "driftshield-delivery",
+                                              "X-API-Key": os.environ.get("DRIFTSHIELD_API_KEY", "")})
+    try:
+        with urllib.request.urlopen(request, timeout=max(1.0, deadline - time.time())) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as error:
+        status, raw = error.code, error.read()
+    except (urllib.error.URLError, OSError):
+        return None, {}
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = {}
+    return status, payload if isinstance(payload, dict) else {}
 
 
 def upload(found: list[dict], run: dict, ctx: dict, deadline: float) -> list[dict]:
@@ -201,7 +209,7 @@ def upload(found: list[dict], run: dict, ctx: dict, deadline: float) -> list[dic
 
 
 def link_sessions(uploads: list[dict], ctx: dict, run: dict, events: list[dict], deadline: float) -> None:
-    base = api_base()
+    base = key_safe_api_base()
     if not base:
         return
     lineage = dslib.branch_ok(ctx["branch"] or "", ctx["repo"], ctx["issue"])
@@ -229,9 +237,8 @@ def link_sessions(uploads: list[dict], ctx: dict, run: dict, events: list[dict],
         if not entries or time.time() > deadline - 30:
             return
         body = {"schema": "driftshield-work-session-links.v1", "observed_at": dslib.now(), "sessions": [e for _, e in entries]}
-        posted = records.post_body(base, os.environ.get("DRIFTSHIELD_API_KEY", ""), body, deadline=deadline - 20, expect_schema=None)
-        status, payload = posted.status, posted.result
-        results = {r.get("submission_id"): r for r in (payload or {}).get("sessions", [])} if isinstance(payload, dict) else {}
+        status, payload = post_links(base, body, deadline - 20)
+        results = {r.get("submission_id"): r for r in payload.get("sessions", [])}
         for u, e in entries:
             r = results.get(e["submission_id"])
             u["link"] = r.get("status") if r else f"http {status}"
@@ -239,47 +246,21 @@ def link_sessions(uploads: list[dict], ctx: dict, run: dict, events: list[dict],
         time.sleep(5)
 
 
-RECORDS_BUDGET_S = int(os.environ.get("DS_RECORDS_BUDGET_S", "120"))
-AFTER_END = {"records.posted", "hook.error", "bundle.uploaded"}  # events that may follow run.ended
+HUB_BUDGET_S = int(os.environ.get("DS_HUB_BUDGET_S", "120"))
+BUNDLE_RESERVE_S = 150
+EVENTS_AFTER_RUN_ENDED = {"hub.sent", "hook.error", "bundle.uploaded"}
 
 
-def post_records(ctx: dict, deadline: float) -> dict:
-    """Post the work records body for this run's issue and leave the outcome as an event. Whatever goes wrong
-    is a status here, never an exception: posted, stale_ignored, unchanged, failed or not_sent (not configured)."""
-    outcome = {"status": "not_sent", "error": None}
-    try:
-        key, base = os.environ.get("DRIFTSHIELD_API_KEY"), api_base()
-        until = min(deadline - 150, time.time() + RECORDS_BUDGET_S)  # leaves the final record and the bundle their time
-        if not key or not base:
-            outcome["error"] = "missing " + ", ".join(n for n, v in (("DRIFTSHIELD_API_KEY", key), ("an API base", base)) if not v)
-        else:
-            try:
-                profile, revision = records.load_profile(os.environ)
-                acceptance = records.settings_from_env(os.environ, profile, ctx["repo"], revision)
-            except records.NotConfigured as exc:
-                outcome["error"] = f"not configured: {exc}"
-            except records.AcceptanceError as exc:
-                outcome.update(status="failed", error=str(exc))
-            else:
-                with dslib.state("state.json") as st:
-                    previous = st.get("records_digest")
-                outcome = records.deliver(records.GhCli(deadline=until), ctx["repo"], ctx["issue"], key=key, api_base=base,
-                                          acceptance=acceptance, now=datetime.now(timezone.utc),
-                                          known_pulls=[ctx["pr"]] if ctx["pr"] else [], previous_digest=previous, deadline=until)
-                if outcome["status"] == "posted":
-                    with dslib.state("state.json") as st:
-                        st["records_digest"] = outcome["digest"]
-    except Exception as exc:
-        dslib.hook_error("stop", exc)
-        outcome = {"status": "failed", "error": type(exc).__name__}
-    data = {k: v for k, v in outcome.items() if k not in ("status", "repository", "issue", "digest") and v is not None}
-    dslib.append_event("records.posted", status=outcome["status"], data=data)
-    return outcome
+def send_to_hub(found: list[dict], ctx: dict, deadline: float) -> None:
+    lead = [t["path"] for t in found if t["agent_id"] is None]
+    outcome = hubsend.send(lead, ctx["repo"], min(deadline - BUNDLE_RESERVE_S, time.time() + HUB_BUDGET_S))
+    if outcome:
+        dslib.append_event("hub.sent", status=outcome["status"], data={"detail": outcome["detail"]})
 
 
 def sequence_complete(events: list[dict]) -> bool:
     """Contiguous sequence numbers, and the last event that is not a post end event is run.ended."""
-    core = [e for e in events if e["type"] not in AFTER_END]
+    core = [e for e in events if e["type"] not in EVENTS_AFTER_RUN_ENDED]
     return bool(core) and [e["seq"] for e in events] == list(range(1, len(events) + 1)) and core[-1]["type"] == "run.ended"
 
 
@@ -355,7 +336,7 @@ def main() -> int:
     facts = integrity(run)
     agents = dslib.read_json(dslib.work() / "agents.json", {}) or {}
     found = transcripts(hook_input, agents)
-    settle([t["path"] for t in found])
+    hubsend.settle([t["path"] for t in found])
     tokens, models = {}, {"lead": run.get("model")}
     for t in found:
         u = usage(t["path"])
@@ -372,8 +353,8 @@ def main() -> int:
     dslib.write_json(out / "record.json", build_record(ctx, run, events, pending, issue_data, facts))  # survives a timeout
     uploads = upload(found, run, ctx, deadline)
     link_sessions(uploads, ctx, run, events, deadline)
-    post_records(ctx, deadline)
-    events = dslib.ledger()  # now with the records outcome
+    send_to_hub(found, ctx, deadline)
+    events = dslib.ledger()
     dslib.write_json(out / "record.json", build_record(ctx, run, events, uploads, issue_data, facts))
     dslib.write_json(out / "uploads.json", {"transcripts": uploads, "at": dslib.now()})
     bundle = send_bundle(found, run, ctx, events, deadline)
