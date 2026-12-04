@@ -12,7 +12,7 @@ base, and the kit's digest at both ends.
 Then, inside one deadline under the hook's 600 s limit:
   1. every transcript through the public SDK (receipts kept as they arrive)
   2. session links that tie those uploads to the issue and PR
-  3. the lead's transcript to the hub (hubsend.py)
+  3. the lead's and helpers' transcripts to the hub (hubsend.py)
   4. the run bundle, record included, for the private store, only if DS_RUNS_BUCKET and its keys
      are set (runstore.py); last, so a failure there can never cost DriftShield its copy
 The record never goes to DriftShield: it is internal delivery data, kept in the private store.
@@ -252,8 +252,7 @@ EVENTS_AFTER_RUN_ENDED = {"hub.sent", "hook.error", "bundle.uploaded"}
 
 
 def send_to_hub(found: list[dict], ctx: dict, deadline: float) -> None:
-    lead = [t["path"] for t in found if t["agent_id"] is None]
-    outcome = hubsend.send(lead, ctx["repo"], min(deadline - BUNDLE_RESERVE_S, time.time() + HUB_BUDGET_S))
+    outcome = hubsend.send([t["path"] for t in found], ctx["repo"], min(deadline - BUNDLE_RESERVE_S, time.time() + HUB_BUDGET_S))
     if outcome:
         dslib.append_event("hub.sent", status=outcome["status"], data={"detail": outcome["detail"]})
 
