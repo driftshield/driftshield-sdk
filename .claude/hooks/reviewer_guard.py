@@ -1,7 +1,8 @@
 """The reviewer's read only check: what the reviewer subagent may run and read.
 
 Only a small plain form of a shell command is read, so there is nothing in it for bash to expand or run that this check did not
-see. Every path is followed to its real place, links included, and must be inside the clone.
+see. Every path is followed to its real place, links included, and must be inside the clone, or be a long tool output that Claude
+Code saved to a file.
 """
 
 from __future__ import annotations
@@ -48,7 +49,8 @@ def plain_commands(command: str) -> list[tuple[list[str], str]] | None:
 def leads_out(path: str, cwd: str) -> bool:
     """True when a path, with every link followed, is a file the review has no business with."""
     real = Path(os.path.realpath(os.path.join(cwd, path)))
-    inside = any(real.is_relative_to(os.path.realpath(r)) for r in (dslib.root(), Path.home() / ".claude" / "projects"))
+    saved_output = real.is_relative_to(os.path.realpath(Path.home() / ".claude" / "projects")) and "tool-results" in real.parts
+    inside = real.is_relative_to(os.path.realpath(dslib.root())) or saved_output
     return not inside and (os.path.lexists(real) or real.parts[1:2] in (("proc",), ("sys",)))
 
 
@@ -92,7 +94,8 @@ def may_run(words: list[str], cwd: str) -> bool:
     if name == "git":
         return git_may_run(args, cwd)
     follows_links = name == "grep" and any(re.match(r"-[^-]*R|--d", w) for w in args)
-    return name in READERS and not follows_links
+    reads_a_list_of_paths = name == "wc" and any(w.startswith("--f") for w in args)
+    return name in READERS and not follows_links and not reads_a_list_of_paths
 
 
 def check_bash(command: str, cwd: str) -> str | None:
@@ -119,7 +122,9 @@ def refusal(tool: str, given: dict, cwd: str) -> str | None:
         return check_bash(given.get("command") or "", cwd)
     if tool in ("Read", "Grep", "Glob"):
         paths = [given.get("file_path") or given.get("path") or "."]
+        pattern = given.get("pattern") or ""
         if tool == "Glob":  # the folder before the first wildcard
-            paths.append(os.path.join(paths[0], os.path.dirname(re.split(r"[*?\[{]", given.get("pattern") or "")[0])))
-        return "Read only the clone." if any(leads_out(p, cwd) for p in paths) else None
+            paths.append(os.path.join(paths[0], os.path.dirname(re.split(r"[*?\[{]", pattern)[0])))
+        climbs = tool == "Glob" and ".." in pattern
+        return "Read only the clone." if climbs or any(leads_out(p, cwd) for p in paths) else None
     return None if tool in OTHER_TOOLS else f"The reviewer is read only, so {tool} is not available to it."
