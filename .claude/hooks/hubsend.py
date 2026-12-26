@@ -66,13 +66,13 @@ def install(folder: Path, deadline: float) -> Path:
     return ds
 
 
-def send(transcripts: list[Path], repository: str, deadline: float) -> HubOutcome | None:
+def send(lead: Path | None, helpers: list[Path], repository: str, deadline: float) -> HubOutcome | None:
     key = os.environ.get("DS_HUB_KEY")
     if not key:
         return None
-    files = [str(p) for p in transcripts if Path(p).is_file()]
-    if not files:
-        return {"status": "failed", "detail": "no transcript to send"}
+    if not (lead and Path(lead).is_file()):
+        return {"status": "failed", "detail": "no lead transcript to send"}
+    files = [str(p) for p in (lead, *helpers) if Path(p).is_file()]
     try:
         settle([Path(p) for p in files])
         with tempfile.TemporaryDirectory() as folder:

@@ -252,7 +252,9 @@ EVENTS_AFTER_RUN_ENDED = {"hub.sent", "hook.error", "bundle.uploaded"}
 
 
 def send_to_hub(found: list[dict], ctx: dict, deadline: float) -> None:
-    outcome = hubsend.send([t["path"] for t in found], ctx["repo"], min(deadline - BUNDLE_RESERVE_S, time.time() + HUB_BUDGET_S))
+    lead = next((t["path"] for t in found if t["agent_id"] is None), None)
+    helpers = [t["path"] for t in found if t["agent_id"] is not None]
+    outcome = hubsend.send(lead, helpers, ctx["repo"], min(deadline - BUNDLE_RESERVE_S, time.time() + HUB_BUDGET_S))
     if outcome:
         dslib.append_event("hub.sent", status=outcome["status"], data={"detail": outcome["detail"]})
 
