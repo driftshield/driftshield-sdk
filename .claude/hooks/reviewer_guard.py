@@ -18,6 +18,7 @@ import dslib
 WORD = r"""(?:[A-Za-z0-9_@%+=:,./^-]|(?<![=:\s|;&])(?<!^)~|'[^']*'|"(?:[^"$`\\]|\\[^"$`\\\n])*")+"""
 TOKEN = re.compile(rf"[ \t]*(?:(?P<quiet>2>/dev/null|2>&1)(?=[\s|;&]|$)|(?P<join>\|\||&&|[|;\n])|(?P<word>{WORD}))")
 READERS = {"cat", "head", "tail", "wc", "ls", "grep", "nl", "stat"}
+FOLLOWS_LINKS = {"grep": r"-[^-]*R|--d", "ls": r"-[^-]*L|--d"}  # options that go through links the check has not followed
 GIT_READERS = {"diff", "log", "show", "status", "rev-parse", "ls-files", "blame", "cat-file"}
 JQ = r"(?is)(?!.*\benv\b).+"
 ACCEPT = r"Accept: [\w./+-]+"
@@ -93,7 +94,7 @@ def may_run(words: list[str], cwd: str) -> bool:
         return False
     if name == "git":
         return git_may_run(args, cwd)
-    follows_links = name == "grep" and any(re.match(r"-[^-]*R|--d", w) for w in args)
+    follows_links = name in FOLLOWS_LINKS and any(re.match(FOLLOWS_LINKS[name], w) for w in args)
     reads_a_list_of_paths = name == "wc" and any(w.startswith("--f") for w in args)
     return name in READERS and not follows_links and not reads_a_list_of_paths
 
