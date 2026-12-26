@@ -5,8 +5,8 @@ GitHub writes are an allowlist: exactly the five that lead.md uses, on this
 run's repository, issue, branch and PR. Everything else that writes is
 refused, including merges, issue edits, comment deletes and dependency
 links. Git pushes go only to the run's branch, never forced. The reviewer
-may only read. Builder and reviewer launches stop at the round cap, on
-agent:stop, on an open blocker, or when GitHub cannot be read.
+may only read (reviewer_guard.py). Builder and reviewer launches stop at the
+round cap, on agent:stop, on an open blocker, or when GitHub cannot be read.
 
 This is a seatbelt. The lock is GitHub's branch protection on main (admins
 included) and the proxy's GraphQL block. The guard lives in files the agent
@@ -24,15 +24,15 @@ from pathlib import Path
 sys.dont_write_bytecode = True  # keep the kit folder clean
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dslib  # noqa: E402
+import reviewer_guard  # noqa: E402
 
 DONT_RETRY = " Do not retry or work around this. If the run cannot go on without it, escalate."
 PROTECTED = (".claude/", ".git/hooks/", ".github/", ".driftshield/ledger.jsonl", ".driftshield/run.json",
              ".driftshield/state.json", ".driftshield/agents.json", ".driftshield/verdicts/", ".driftshield/out/")
 RAW_MARKS = tuple(p for p in PROTECTED if p != ".github/") + (".github/ISSUE_TEMPLATE", ".github/workflows")
 READ_CMDS = {"cat", "head", "tail", "ls", "wc", "grep", "diff", "stat", "file", "nl", "sha256sum", "md5sum", "test", "true"}
-REVIEWER_CMDS = {"cat", "head", "tail", "wc", "ls", "grep", "nl", "stat", "file"}
-REVIEWER_GIT = {"diff", "log", "show", "status", "rev-parse", "ls-files", "blame", "cat-file"}
-GIT_READ = REVIEWER_GIT | {"branch", "fetch", "merge-base", "describe", "for-each-ref", "ls-remote", "show-ref", "grep"}
+GIT_READ = {"diff", "log", "show", "status", "rev-parse", "ls-files", "blame", "cat-file", "branch", "fetch", "merge-base", "describe",
+            "for-each-ref", "ls-remote", "show-ref", "grep"}
 PUSH_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--progress", "--porcelain"}
 DIAGRAM_CHECK = ".claude/skills/issue-diagram/check_diagram.py"  # reads the file it is given, writes nothing
 ALLOWED_WRITES = ("POST issues/<n>/comments with --input, POST issues/<n>/labels, DELETE issues/<n>/labels/<name>, "
@@ -51,9 +51,7 @@ def protected(path: str) -> bool:
     return any(r == p.rstrip("/") or r.startswith(p) for p in PROTECTED)
 
 
-def check_path(path: str, agent: str) -> str | None:
-    if agent == "reviewer":
-        return "The reviewer is read only." + DONT_RETRY
+def check_path(path: str) -> str | None:
     if path and protected(path):
         return "The kit, .github/ and the run's own evidence files are read only in a delivery run." + DONT_RETRY
     return None
@@ -216,19 +214,6 @@ def check_gh(words: list[str]) -> str | None:
 
 # ---------- Bash ----------
 
-def reviewer_may_run(words: list[str]) -> bool:
-    name = Path(words[0]).name
-    if name == "git":
-        sub = words[1] if len(words) > 1 else ""
-        return sub in REVIEWER_GIT and not any(w.startswith(("--output", "-o", "--ext-diff")) for w in words[2:])
-    if name == "gh":
-        call = dslib.gh_api_call(words)
-        return call is not None and call["method"] == "GET"
-    if name == "ds-check":
-        return words[1:] == ["--list"]
-    return name in REVIEWER_CMDS
-
-
 def read_only(words: list[str]) -> bool:
     name = Path(words[0]).name
     if name == "git":
@@ -257,13 +242,9 @@ def touches_protected_unsafely(segs: list[list[str]]) -> bool:
     return any(segment_touches_protected(seg) and not read_only(seg) for seg in segs)
 
 
-def check_bash(command: str, agent: str) -> str | None:
+def check_bash(command: str) -> str | None:
     segs, targets = dslib.parse_command(command)
     substitution = dslib.has_substitution(command)
-    if agent == "reviewer":
-        if targets or substitution or not all(reviewer_may_run(w) for w in segs):
-            return ("The reviewer is read only: cat head tail wc ls grep nl stat file, git diff log show status "
-                    "rev-parse ls-files blame cat-file, gh api GET and ds-check --list." + DONT_RETRY)
     if substitution and any(Path(w[0]).name in ("git", "gh", "curl", "wget") for w in segs):
         return "No command substitution in git, gh or curl commands: write the values out." + DONT_RETRY
     if any(protected(t) for t in targets):
@@ -332,11 +313,13 @@ def decide(hook_input: dict) -> str | None:
         return "configuration change" if hook_input.get("source") in ("project_settings", "local_settings", "skills") else None
     tool = hook_input.get("tool_name") or ""
     tool_input = hook_input.get("tool_input") or {}
-    agent = hook_input.get("agent_type") or ""
+    if hook_input.get("agent_type") == "reviewer":
+        reason = reviewer_guard.refusal(tool, tool_input, hook_input.get("cwd") or str(dslib.root()))
+        return reason + DONT_RETRY if reason else None
     if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
-        return check_path(tool_input.get("file_path") or tool_input.get("notebook_path") or "", agent)
+        return check_path(tool_input.get("file_path") or tool_input.get("notebook_path") or "")
     if tool == "Bash":
-        return check_bash(tool_input.get("command") or "", agent)
+        return check_bash(tool_input.get("command") or "")
     if tool == "Agent":
         return check_agent(tool_input, hook_input)
     if tool.startswith("mcp__") and re.search(r"create|update|delete|merge|push|add|remove|write|close|submit|request|assign", tool):

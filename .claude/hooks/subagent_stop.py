@@ -12,17 +12,13 @@ public safety scan, only the verdict and counts go on GitHub. The full
 verdict is kept in .driftshield/verdicts/round-<k>.json either way, and
 that file is what the lead reads.
 
-The comment goes into the private run store when DS_REVIEWER_POST_VIA_STORE
-is 1, and a function in AWS posts it as the reviewer's GitHub App after it
-checks the PR is open on the same branch and head. The App key never enters
-the session. Without that, the App posts directly if its key is set, else
-the run's identity does.
+The reviewer's GitHub App posts the comment if its key is set, else the run's
+identity does.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from pathlib import Path
@@ -30,7 +26,6 @@ from pathlib import Path
 sys.dont_write_bytecode = True  # keep the kit folder clean
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dslib  # noqa: E402
-import runstore  # noqa: E402
 
 
 def extract_json(text: str) -> tuple[str, dict] | None:
@@ -172,26 +167,16 @@ def main() -> int:
         raw, verdict = parsed
     dslib.write_json(dslib.work() / "verdicts" / f"round-{round_no}.json", verdict)
     withheld = dslib.unsafe(raw)
-    comment_id, posted_as, reviewer_login, app_note, queued, queue_note = None, None, None, None, None, None
+    comment_id, posted_as, reviewer_login, app_note = None, None, None, None
     if pr:
         text = comment_body(round_no, verdict, withheld)
-        # Through the run store, where the reviewer poster in AWS puts it on the PR as the reviewer's GitHub App;
-        # else as the App directly when its key is set; else as the run's identity. Each step says why it was skipped.
-        ctx = {"repo": run.get("repository"), "issue": run.get("issue"), "pr": pr["number"],
-               "branch": (pr.get("head") or {}).get("ref") or dslib.branch()}
-        queued, queue_note = runstore.queue_reviewer_post(run, ctx, round_no, verdict.get("head_sha"), text)
-        if queued:
-            posted_as = "reviewer_queued"
-            reviewer_login = next((x.strip() for x in os.environ.get("DS_REVIEWER_LOGINS", "").split(",")
-                                   if x.strip().endswith("[bot]")), None)
-        else:
-            posted, app_note = dslib.post_as_reviewer(run.get("repository"), pr["number"], text)
-            posted_as = "reviewer_app" if posted is not None else "run_identity"
-            if posted is None:
-                posted = dslib.gh_json(f"repos/{run.get('repository')}/issues/{pr['number']}/comments", body={"body": text})
-            comment_id = posted.get("id") if isinstance(posted, dict) else None
-            if posted_as == "reviewer_app":
-                reviewer_login = (posted.get("user") or {}).get("login")
+        posted, app_note = dslib.post_as_reviewer(run.get("repository"), pr["number"], text)
+        posted_as = "reviewer_app" if posted is not None else "run_identity"
+        if posted is None:
+            posted = dslib.gh_json(f"repos/{run.get('repository')}/issues/{pr['number']}/comments", body={"body": text})
+        comment_id = posted.get("id") if isinstance(posted, dict) else None
+        if posted_as == "reviewer_app":
+            reviewer_login = (posted.get("user") or {}).get("login")
         if reviewer_login:
             with dslib.state("run.json") as info:
                 info["reviewer_login"] = reviewer_login
@@ -201,8 +186,7 @@ def main() -> int:
         head_sha=verdict.get("head_sha"), status=verdict["verdict"],
         ac_refs=dslib.items_in(" ".join(str(a.get("ac")) for a in verdict.get("ac_assessment") or [] if isinstance(a, dict))) or None,
         data={"ac_assessment": verdict.get("ac_assessment"), "findings": findings, "resolved": verdict.get("resolved"),
-              "comment_id": comment_id, "posted": comment_id is not None or bool(queued), "posted_as": posted_as,
-              "queued_key": queued, "reviewer_queue_note": queue_note,
+              "comment_id": comment_id, "posted": comment_id is not None, "posted_as": posted_as,
               "reviewer_login": reviewer_login, "reviewer_app_note": app_note, "withheld": bool(withheld),
               "invalid": bool(errors), "reviewer_round": verdict.get("round")})
     dslib.append_event("agent.finished", actor=actor, data=finished)
